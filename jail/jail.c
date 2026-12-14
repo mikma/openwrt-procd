@@ -7801,6 +7801,7 @@ static void post_main(struct uloop_timeout *t)
 	if (jail_process.pid > 0) {
 		/* parent process */
 		char sig_buf[1];
+		ssize_t nread;
 
 		close(parent_pidfd);
 		jail_process.cb = jail_process_handler;
@@ -7855,10 +7856,33 @@ static void post_main(struct uloop_timeout *t)
 			exec_ack_uloop.fd = exec_ack[0];
 			uloop_fd_add(&exec_ack_uloop, ULOOP_READ);
 		}
-		if (read(pipes[0], sig_buf, 1) < 1) {
+		/*
+		 * The signal handlers are installed without SA_RESTART, so a
+		 * plain read() returns EINTR when e.g. a reload SIGHUP arrives
+		 * before the child has written its byte.
+		 */
+		nread = xread_byte(pipes[0], sig_buf);
+		if (nread < 1) {
+			pid_t wpid;
+
+			/*
+			 * Only EOF proves the child is gone. On a read error it
+			 * may still be waiting for us in sock_recv_fds(), so kill
+			 * it, or the waitpid() below never returns.
+			 */
+			if (nread < 0) {
+				ERROR("can't read from child: %m\n");
+				jail_pidfd_send_signal(SIGKILL);
+			}
+
 			child_status = 0;
-			if (waitpid(jail_process.pid, &child_status, 0) == jail_process.pid &&
-			    WIFSIGNALED(child_status))
+			do {
+				wpid = waitpid(jail_process.pid, &child_status, 0);
+			} while (wpid < 0 && errno == EINTR);
+
+			if (wpid != jail_process.pid)
+				ERROR("can't read from child\n");
+			else if (WIFSIGNALED(child_status))
 				ERROR("can't read from child: killed by signal %d\n", WTERMSIG(child_status));
 			else if (WIFEXITED(child_status))
 				ERROR("can't read from child: exited %d\n", WEXITSTATUS(child_status));
